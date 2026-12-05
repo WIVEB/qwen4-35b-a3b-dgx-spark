@@ -1,0 +1,9 @@
+[Unit]
+Description=GB10 unified-memory watchdog (restart model container before the box freezes)
+After=docker.service
+[Service]
+Environment="CONTAINER=qwen4"
+ExecStart=/usr/local/sbin/mem-watchdog.sh
+Restart=always
+[Install]
+WantedBy=multi-user.target

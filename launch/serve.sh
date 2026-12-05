@@ -1,0 +1,54 @@
+#!/bin/bash
+# Serve Qwen4-35B-A3B (NVFP4) with vLLM on one NVIDIA GB10 box (DGX Spark / ASUS Ascent GX10).
+#
+#   DRAFTER=mtp     (default) native MTP head, best under concurrency (agents, sub-agents, several users)
+#   DRAFTER=dflash  RadixArk DFlash2 drafter, best only for strictly sequential use (one request at a time)
+#
+# Every setting is an environment variable:
+#   MTP=3              MTP draft tokens (DRAFTER=mtp)
+#   DRAFT_VOCAB=       path to a reduced draft vocabulary .npy (tools/make_draft_vocab.py); empty = full vocabulary
+#   ENGRAM_DISK=1      read the 20.5 GB n-gram (Engram/PLE) table from disk instead of memory: ~2.5x KV cache
+#   MEM=0.70           --gpu-memory-utilization (counts everything in vLLM; leave room, the GB10 freezes when full)
+#   CTX=524288         max context per request
+#   KV=fp8             KV cache dtype
+#   ASYNC=3            --async-scheduling-depth (must be >= 1)
+#   PORT=8000  NAME=qwen4  MODEL=RadixArk/Qwen4-35B-A3B-NVFP4  DRAFT_MODEL=RadixArk/Qwen4-35B-A3B-Dflash2
+#   IMG=qwen4-vllm:recipe (build with docker/Dockerfile)   HF_CACHE=~/.cache/huggingface   CACHE_DIR=~/.cache/qwen4-vllm (vLLM/FlashInfer/Triton compile caches)
+set -euo pipefail
+DRAFTER=${DRAFTER:-mtp}; MTP=${MTP:-3}; DRAFT_VOCAB=${DRAFT_VOCAB:-}; ENGRAM_DISK=${ENGRAM_DISK:-1}
+MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}
+PORT=${PORT:-8000}; NAME=${NAME:-qwen4}; IMG=${IMG:-qwen4-vllm:recipe}
+MODEL=${MODEL:-RadixArk/Qwen4-35B-A3B-NVFP4}; DRAFT_MODEL=${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}
+HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}; CACHE_DIR=${CACHE_DIR:-$HOME/.cache/qwen4-vllm}
+
+ARGS=(); ENV=(); VOL=()
+[ "$ENGRAM_DISK" = 1 ] && ARGS+=(--engram-config '{"disk_offload":true}')
+case "$DRAFTER" in
+  mtp)
+    SPEC="{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"index_share_for_mtp_iteration\":true}"
+    [ -n "$DRAFT_VOCAB" ] && ENV+=(-e VLLM_MTP_DRAFT_VOCAB=/opt/draft_vocab.npy) ;;
+  dflash)
+    # 1 anchor + 7 drafted tokens (the drafter's block size). The QSA ring needs an explicit block size here.
+    SPEC="{\"method\":\"dflash\",\"model\":\"$DRAFT_MODEL\",\"num_speculative_tokens\":7,\"enable_adaptive_verification\":false}"
+    ARGS+=(--block-size 864)
+    ENV+=(-e QWEN4_DFLASH_TAP_SHIFT=1)
+    [ -n "$DRAFT_VOCAB" ] && ENV+=(-e VLLM_DFLASH_DRAFT_VOCAB=/opt/draft_vocab.npy) ;;
+  *) echo "DRAFTER must be mtp or dflash" >&2; exit 1 ;;
+esac
+[ -n "$DRAFT_VOCAB" ] && VOL+=(-v "$(realpath "$DRAFT_VOCAB")":/opt/draft_vocab.npy:ro)
+
+mkdir -p "$CACHE_DIR"
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
+  --cpuset-cpus 5-9,15-19 --ulimit memlock=-1 --ulimit stack=67108864 \
+  --log-opt max-size=50m --log-opt max-file=3 -p "$PORT":8000 \
+  -v "$CACHE_DIR":/root/.cache -v "$HF_CACHE":/root/.cache/huggingface "${VOL[@]}" \
+  -e VLLM_USE_RUST_FRONTEND=1 "${ENV[@]}" \
+  "$IMG" "$MODEL" --served-model-name qwen4-35b-a3b --host 0.0.0.0 --port 8000 --trust-remote-code \
+  --enable-prefix-caching --enable-prompt-tokens-details --tensor-parallel-size 1 \
+  --gpu-memory-utilization "$MEM" --max-model-len "$CTX" --max-num-seqs 16 --async-scheduling-depth "$ASYNC" \
+  --kv-cache-dtype "$KV" --attention-config.indexer_kv_dtype fp8 \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 "${ARGS[@]}" \
+  --speculative-config "$SPEC" >/dev/null
+echo "$NAME started on :$PORT (DRAFTER=$DRAFTER DRAFT_VOCAB=${DRAFT_VOCAB:-none} ENGRAM_DISK=$ENGRAM_DISK MEM=$MEM CTX=$CTX)"
+echo "follow: docker logs -f $NAME   (first start compiles kernels and can take several minutes)"
