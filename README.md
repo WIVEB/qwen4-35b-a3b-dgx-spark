@@ -17,6 +17,8 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 - **Put the n-gram (Engram) table on disk**: the KV cache goes from ~1.8M to ~4.5M tokens; the speed difference stayed within our measurement noise.
 - **Store the GDN state in bf16** (`--mamba-ssm-cache-dtype bfloat16`; the checkpoint asks float32): +5–8%, quality
   within run-to-run noise in our token-level test. Default in `launch/serve.sh`.
+- **Set `--max-num-batched-tokens 8192`.** vLLM deliberately puts the GB10 on its small tier (2048 tokens per prefill
+  chunk); 8192 made prefill ~1.6x faster (6,200 tok/s on a 100k prompt) with no decode loss. Default in `launch/serve.sh`.
 - **Run the memory watchdog.** The GB10 does not OOM-kill: it freezes.
 
 ## Results
@@ -39,7 +41,8 @@ state in float32 (the current bf16 default is 5–8% faster) and a 48k reduced v
 Replaying 8 of our real agent conversations at once (`tests/replay_load.py`): MTP3 + reduced vocab **130 tok/s**,
 DFlash2 + reduced vocab 133 tok/s (a tie, with half the KV cache), n-gram prompt lookup 81 tok/s.
 
-Prefill (cold, one request): ~3,100–3,200 tok/s at 438k tokens, flat with length. Needle retrieval at 200k: OK.
+Prefill (cold, one request) at 438k tokens: ~3,100–3,200 tok/s with vLLM's default chunk, **4,659 tok/s with
+`--max-num-batched-tokens 8192`** (see below). Needle retrieval at 200k: OK.
 
 Raw numbers: `results/`.
 
@@ -63,6 +66,18 @@ busy.
 `local-inference-lab/Qwen4-35B-A3B-NVFP4` is ~7% faster under load; its published accuracy recovery is 99–102% and our
 measurement shows only a small drift. `--moe-backend`: `auto` (FlashInfer TRT-LLM) and `marlin` measured equal,
 `flashinfer_cutlass` slightly slower, `b12x` refuses to start (the MTP head's experts are unquantized).
+
+### Prefill chunk size (`--max-num-batched-tokens`)
+
+`local-inference-lab` NVFP4, MTP3 + 32k-style vocab, GDN bf16. Prefill of a 100k-token prompt (`tests/needle_test.py`)
+and decode totals (`tests/general_bench.py`):
+
+| chunk | prefill 100k | 4 streams | 8 streams |
+|---|---|---|---|
+| 2048 (vLLM's GB10 default) | ~3,900 tok/s (one run, other requests in flight: indicative only) | — | — |
+| **8192** | **6,217 tok/s** | **141** | **197** |
+| 16384 | 5,786 tok/s | 134 | 182 |
+| 32768 | 5,761 tok/s | 139 | 174 |
 
 ## Setup
 

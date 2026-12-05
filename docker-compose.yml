@@ -25,7 +25,7 @@ services:
       RadixArk/Qwen4-35B-A3B-NVFP4 --served-model-name qwen4-35b-a3b --host 0.0.0.0 --port 8000 --trust-remote-code
       --enable-prefix-caching --enable-prompt-tokens-details --tensor-parallel-size 1
       --gpu-memory-utilization 0.70 --max-model-len 524288 --max-num-seqs 16 --async-scheduling-depth 3
-      --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 --mamba-ssm-cache-dtype bfloat16
+      --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 --mamba-ssm-cache-dtype bfloat16 --max-num-batched-tokens 8192
       --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
       --engram-config '{"disk_offload":true}'
       --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
