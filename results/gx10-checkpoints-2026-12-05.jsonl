@@ -1,0 +1,1 @@
+{"label": "local-inference-lab-nvfp4", "single_prose_greedy": 68.7, "single_prose_low": 65.7, "single_chat_greedy": 58.4, "single_chat_low": 65.5, "single_code_greedy": 85.2, "single_code_low": 89.4, "concurrent_4_total": 145.1, "concurrent_8_total": 199.9, "acceptance_rate": 0.442, "tokens_per_step": 2.33}

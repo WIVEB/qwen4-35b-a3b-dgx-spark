@@ -1,0 +1,31 @@
+# Same server as launch/serve.sh (DRAFTER=mtp), as a compose file. Build the image first:
+#   docker build -t qwen4-vllm:recipe -f docker/Dockerfile .
+# Put your reduced draft vocabulary at ./draft_vocab.npy (tools/make_draft_vocab.py), or remove the two lines marked (vocab).
+services:
+  qwen4:
+    image: qwen4-vllm:recipe
+    container_name: qwen4
+    restart: unless-stopped
+    ipc: host
+    cpuset: "5-9,15-19"          # the 10 performance cores of the GB10
+    ulimits: { memlock: -1, stack: 67108864 }
+    ports: ["8000:8000"]
+    volumes:
+      - ${HF_CACHE:-~/.cache/huggingface}:/root/.cache/huggingface
+      - ${CACHE_DIR:-~/.cache/qwen4-vllm}:/root/.cache
+      - ./draft_vocab.npy:/opt/draft_vocab.npy:ro          # (vocab)
+    environment:
+      VLLM_USE_RUST_FRONTEND: "1"
+      VLLM_MTP_DRAFT_VOCAB: /opt/draft_vocab.npy           # (vocab)
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+    command: >
+      RadixArk/Qwen4-35B-A3B-NVFP4 --served-model-name qwen4-35b-a3b --host 0.0.0.0 --port 8000 --trust-remote-code
+      --enable-prefix-caching --enable-prompt-tokens-details --tensor-parallel-size 1
+      --gpu-memory-utilization 0.70 --max-model-len 524288 --max-num-seqs 16 --async-scheduling-depth 3
+      --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 --mamba-ssm-cache-dtype bfloat16
+      --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
+      --engram-config '{"disk_offload":true}'
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'

@@ -14,6 +14,8 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 - **A reduced draft vocabulary is the biggest single lever for MTP**: +32–35% single-stream, +13–17% under load, outputs
   unchanged. Build yours from your own traffic with `tools/make_draft_vocab.py`.
 - **Put the n-gram (Engram) table on disk**: the KV cache goes from ~1.8M to ~4.5M tokens; the speed difference stayed within our measurement noise.
+- **Store the GDN state in bf16** (`--mamba-ssm-cache-dtype bfloat16`; the checkpoint asks float32): +5–8%, quality
+  within run-to-run noise in our token-level test. Default in `launch/serve.sh`.
 - **Run the memory watchdog.** The GB10 does not OOM-kill: it freezes.
 
 ## Results
@@ -46,6 +48,19 @@ almost free, which is why DFlash2 shines on dense 27B models. Here, every reject
 nothing: short, accurate drafts (MTP, ~45% accepted) beat long blocks (DFlash2, ~25% accepted) as soon as the GPU is
 busy.
 
+### Further tuning (MTP3 + reduced vocab, GDN state in bf16)
+
+| | RadixArk NVFP4 | `local-inference-lab` NVFP4 (MXFP8 attention) |
+|---|---|---|
+| 1 stream — prose / chat / code | 63 / 56 / 77 | **69 / 58 / 85** |
+| 4 / 8 streams (total) | 136 / 186 | **145 / 200** |
+| token-level drift vs RadixArk | — | top-1 agreement 2–3 points below run-to-run noise, mean log-prob −0.03 on long inputs |
+| needle at 200k, health check | pass | pass |
+
+`local-inference-lab/Qwen4-35B-A3B-NVFP4` is ~7% faster under load; its published accuracy recovery is 99–102% and our
+measurement shows only a small drift. `--moe-backend`: `auto` (FlashInfer TRT-LLM) and `marlin` measured equal,
+`flashinfer_cutlass` slightly slower, `b12x` refuses to start (the MTP head's experts are unquantized).
+
 ## Setup
 
 ```bash
@@ -59,8 +74,9 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2        # only for DRAFTER=dflash
 # 3. optional but recommended: a reduced draft vocabulary built from text that looks like YOUR traffic
 python3 tools/make_draft_vocab.py --size 48000 --out draft_vocab.npy my_logs.jsonl my_code.txt
 
-# 4. serve (port 8000, OpenAI-compatible)
+# 4. serve (port 8000, OpenAI-compatible) -- or: docker compose up -d (docker-compose.yml, MTP3)
 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh            # MTP3, recommended
+MODEL=local-inference-lab/Qwen4-35B-A3B-NVFP4 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # ~7% faster
 DRAFTER=dflash DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # sequential use only
 
 # 5. memory watchdog (restarts the container before the box freezes)
@@ -96,12 +112,16 @@ gives 24–26%, the same as SGLang itself. `QWEN4_DFLASH_TAP_SHIFT` (default 1) 
 - **DFlash2 needs `--block-size 864`** (the automatic block size breaks the QSA ring: "capacity 12 must divide 2240").
 - Adaptive verification does not work with the n-gram table's attention backend; `--async-scheduling-depth` must be ≥ 1;
   `suffix` decoding is refused for Qwen4Exp.
-- Without reasoning (`none`), the model occasionally gets simple facts wrong; use `temperature: 0` for health checks.
+- Without reasoning (`none`), the model occasionally gets simple facts wrong; health checks use arithmetic.
+- A literal `<tool_call>` quoted in prose stays text (no false tool call), but the parser **strips the tag** from the
+  content. `tests/health_check.py` warns about it.
 
 ## Benchmarks you can rerun
 
 - `tests/general_bench.py <label> --url http://localhost:8000` — the table above.
 - `tests/replay_load.py <label> --data your_conversations.jsonl` — replays your own agent conversations, N in parallel.
+- `tests/health_check.py` — reasoning efforts, tool call, literal tool tag, prefix-cache reuse (exit code 0 = OK).
+- `tests/needle_test.py --tokens 200000` — prefill speed and needle retrieval with synthetic filler (no external data).
 
 ## Credits
 

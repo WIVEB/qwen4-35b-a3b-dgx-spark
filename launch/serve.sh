@@ -12,11 +12,17 @@
 #   CTX=524288         max context per request
 #   KV=fp8             KV cache dtype
 #   ASYNC=3            --async-scheduling-depth (must be >= 1)
-#   PORT=8000  NAME=qwen4  MODEL=RadixArk/Qwen4-35B-A3B-NVFP4  DRAFT_MODEL=RadixArk/Qwen4-35B-A3B-Dflash2
+#   SSM=bfloat16       GDN (linear attention) state dtype; the checkpoint asks float32. bf16: +5-8% decode, quality
+#                      within run-to-run noise in our token-level test (see README)
+#   MOE=auto           --moe-backend (auto = FlashInfer TRT-LLM here; marlin measured equal; b12x is refused because
+#                      the MTP head's experts are unquantized)
+#   PORT=8000  NAME=qwen4  MODEL=RadixArk/Qwen4-35B-A3B-NVFP4 (or local-inference-lab/Qwen4-35B-A3B-NVFP4: MXFP8
+#              attention, ~7% faster, small measured drift — see README)
+#    DRAFT_MODEL=RadixArk/Qwen4-35B-A3B-Dflash2
 #   IMG=qwen4-vllm:recipe (build with docker/Dockerfile)   HF_CACHE=~/.cache/huggingface   CACHE_DIR=~/.cache/qwen4-vllm (vLLM/FlashInfer/Triton compile caches)
 set -euo pipefail
 DRAFTER=${DRAFTER:-mtp}; MTP=${MTP:-3}; DRAFT_VOCAB=${DRAFT_VOCAB:-}; ENGRAM_DISK=${ENGRAM_DISK:-1}
-MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}
+MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}
 PORT=${PORT:-8000}; NAME=${NAME:-qwen4}; IMG=${IMG:-qwen4-vllm:recipe}
 MODEL=${MODEL:-RadixArk/Qwen4-35B-A3B-NVFP4}; DRAFT_MODEL=${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}
 HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}; CACHE_DIR=${CACHE_DIR:-$HOME/.cache/qwen4-vllm}
@@ -47,8 +53,8 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
   "$IMG" "$MODEL" --served-model-name qwen4-35b-a3b --host 0.0.0.0 --port 8000 --trust-remote-code \
   --enable-prefix-caching --enable-prompt-tokens-details --tensor-parallel-size 1 \
   --gpu-memory-utilization "$MEM" --max-model-len "$CTX" --max-num-seqs 16 --async-scheduling-depth "$ASYNC" \
-  --kv-cache-dtype "$KV" --attention-config.indexer_kv_dtype fp8 \
+  --kv-cache-dtype "$KV" --attention-config.indexer_kv_dtype fp8 --mamba-ssm-cache-dtype "$SSM" --moe-backend "$MOE" \
   --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 "${ARGS[@]}" \
   --speculative-config "$SPEC" >/dev/null
-echo "$NAME started on :$PORT (DRAFTER=$DRAFTER DRAFT_VOCAB=${DRAFT_VOCAB:-none} ENGRAM_DISK=$ENGRAM_DISK MEM=$MEM CTX=$CTX)"
+echo "$NAME started on :$PORT (DRAFTER=$DRAFTER DRAFT_VOCAB=${DRAFT_VOCAB:-none} ENGRAM_DISK=$ENGRAM_DISK SSM=$SSM MOE=$MOE MEM=$MEM CTX=$CTX)"
 echo "follow: docker logs -f $NAME   (first start compiles kernels and can take several minutes)"
