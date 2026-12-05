@@ -15,6 +15,7 @@
 #   ASYNC=3            --async-scheduling-depth (vLLM minimum and default: 2)
 #   SSM=bfloat16       GDN (linear attention) state dtype; the checkpoint asks float32. bf16: +5-8% decode, quality
 #                      within run-to-run noise in our token-level test (see README)
+#   LM_HEAD_INT8=0     1 = INT8 weight-only target lm_head (patches/lmhead): half the head's bytes per step
 #   SEQS=16            --max-num-seqs
 #   EXTRA_ARGS=        extra vLLM arguments, split on spaces: no JSON, use dotted keys
 #                      (e.g. --compilation-config.cudagraph_mode FULL_AND_PIECEWISE)
@@ -29,12 +30,13 @@
 #   IMG=qwen4-vllm:recipe (build with docker/Dockerfile)   HF_CACHE=~/.cache/huggingface   CACHE_DIR=~/.cache/qwen4-vllm (vLLM/FlashInfer/Triton compile caches)
 set -euo pipefail
 DRAFTER=${DRAFTER:-mtp}; MTP=${MTP:-2}; DRAFT_VOCAB=${DRAFT_VOCAB:-}; ENGRAM_DISK=${ENGRAM_DISK:-1}
-MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}; BATCH=${BATCH:-8192}; SEQS=${SEQS:-16}; EXTRA_ARGS=${EXTRA_ARGS:-}; SPEC_EXTRA=${SPEC_EXTRA:-}
+MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}; BATCH=${BATCH:-8192}; SEQS=${SEQS:-16}; LM_HEAD_INT8=${LM_HEAD_INT8:-0}; EXTRA_ARGS=${EXTRA_ARGS:-}; SPEC_EXTRA=${SPEC_EXTRA:-}
 PORT=${PORT:-8000}; NAME=${NAME:-qwen4}; IMG=${IMG:-qwen4-vllm:recipe}
 MODEL=${MODEL:-RadixArk/Qwen4-35B-A3B-NVFP4}; DRAFT_MODEL=${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}
 HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}; CACHE_DIR=${CACHE_DIR:-$HOME/.cache/qwen4-vllm}
 
 ARGS=(); ENV=(); VOL=()
+[ "$LM_HEAD_INT8" = 1 ] && ENV+=(-e VLLM_LM_HEAD_INT8=1)
 [ "$ENGRAM_DISK" = 1 ] && ARGS+=(--engram-config '{"disk_offload":true}')
 case "$DRAFTER" in
   mtp)

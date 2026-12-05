@@ -102,6 +102,25 @@ Measured and not kept (MTP2 or MTP3, within noise or worse): `--async-scheduling
 `draft_lm_head_quantization: fp8` does not start together with the reduced draft vocabulary (the quantized head has a
 different weight layout); with 32k rows the head is ~125 MiB per draft step, so the expected gain is about 1%.
 
+### INT8 target `lm_head` (optional, `LM_HEAD_INT8=1`)
+
+The target's output head (248,320 x 2,048) stays bf16 in both NVFP4 checkpoints: ~1 GB read on every decode step.
+`patches/lmhead` quantizes it at load time to INT8, one scale per vocabulary row, and runs it through vLLM's GPTQ-Marlin
+W8A16 kernel (activations stay bf16). Head GEMM alone: 4.4 → 2.2 ms. FP8 through Marlin was as fast but with ~3x the
+logit error (2.5% vs 0.9%); `torch._scaled_mm` row-wise FP8 returned inf on this GB10.
+
+MTP2, two alternating runs each (tok/s):
+
+| | 1 stream prose / chat / code | 4 streams | 8 streams |
+|---|---|---|---|
+| bf16 head | 74, 72 / 76, 74 / 92, 85 | 164, 165 | 210, 215 |
+| INT8 head | 79, 74 / 85, 74 / **98, 96** | 172, 162 | 243, 212 |
+
+Code is faster in both runs (+9%); elsewhere the mean is +2–7%, within run-to-run noise. Token-level quality on held-out
+conversations is unchanged: top-1 agreement with the bf16 head 83.3 / 74.3 / 72.4% (long after 4k / long before 4k /
+short) vs 83.3 / 74.4 / 72.3% between two bf16 runs. Costs ~0.5 GB of memory (the bf16 head is kept for the reduced draft
+vocabulary). Off by default until we have more runs.
+
 ### Prefill chunk size (`--max-num-batched-tokens`)
 
 `local-inference-lab` NVFP4, MTP3 + 32k-style vocab, GDN bf16. Prefill of a 100k-token prompt (`tests/needle_test.py`)
@@ -146,6 +165,7 @@ All settings are environment variables documented at the top of `launch/serve.sh
 | Patch | Purpose |
 |---|---|
 | `frspec/patch_mtp_draft_vocab.py` | The MTP draft step scores only the ids in `DRAFT_VOCAB` (970 → 188 MiB read per drafted token with 48k ids). The target still verifies on the full vocabulary: outputs are identical. Idea from FR-Spec (frequency-ranked speculative sampling). |
+| `lmhead/patch_lm_head_int8.py` | INT8 weight-only target `lm_head` through Marlin, quantized after the weights load (`LM_HEAD_INT8=1`). |
 | `dflash/01_qwen4exp_allowlist_dflash.py` | Allows `dflash` for Qwen4Exp (upstream only allows MTP and n-gram). |
 | `dflash/02b_…` | Verification only: an older None-dereference is fixed upstream. |
 | `dflash/03b_qwen4exp_aux_hidden_states_capture.py` | Feeds the DFlash2 drafter the hidden states it was trained on. |
