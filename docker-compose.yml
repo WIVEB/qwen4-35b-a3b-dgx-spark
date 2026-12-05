@@ -28,4 +28,4 @@ services:
       --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 --mamba-ssm-cache-dtype bfloat16 --max-num-batched-tokens 8192
       --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
       --engram-config '{"disk_offload":true}'
-      --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+      --speculative-config '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'

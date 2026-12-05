@@ -9,7 +9,7 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 ## TL;DR
 
 - **Pick the drafter by concurrency, not by number of users.** An agentic coding setup (sub-agents, parallel tool
-  calls) keeps 4–8 requests in flight even for one person: use the **native MTP head (3 tokens) with a reduced draft
+  calls) keeps 4–8 requests in flight even for one person: use the **native MTP head (2 tokens) with a reduced draft
   vocabulary**. DFlash2 only pays off for strictly sequential use (plain chat, one-shot code generation).
 - **A reduced draft vocabulary is the biggest single lever for MTP**: with the public English+code list shipped in
   `vocab/` (32k ids): **+31–50% single-stream, +20–25% under load**, outputs unchanged. For other languages or your own
@@ -19,6 +19,9 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
   within run-to-run noise in our token-level test. Default in `launch/serve.sh`.
 - **Set `--max-num-batched-tokens 8192`.** vLLM deliberately puts the GB10 on its small tier (2048 tokens per prefill
   chunk); 8192 made prefill ~1.6x faster (6,200 tok/s on a 100k prompt) with no decode loss. Default in `launch/serve.sh`.
+- **Draft 2 tokens, not 3.** Qwen4's MTP head is trained for one step; reused for later steps, on prose, a second drafted
+  token is kept ~47% of the time when the first was, a third only ~29%. MTP2 beat MTP3 in every run: +3–5% single-stream, ~+10% at
+  4 streams, ~+7% at 8 (tables below were measured with MTP3). Default in `launch/serve.sh`.
 - **Run the memory watchdog.** The GB10 does not OOM-kill: it freezes.
 
 ## Results
@@ -67,6 +70,38 @@ busy.
 measurement shows only a small drift. `--moe-backend`: `auto` (FlashInfer TRT-LLM) and `marlin` measured equal,
 `flashinfer_cutlass` slightly slower, `b12x` refuses to start (the MTP head's experts are unquantized).
 
+### Draft depth and other serving knobs
+
+`local-inference-lab` NVFP4, public 32k draft vocabulary, GDN bf16, chunk 8192. `tests/general_bench.py` (tok/s), repeated
+runs shown as ranges. Raw data: `results/gx10-mtp-depth-tuning-2026-12-05.jsonl`.
+
+| | 1 stream prose / chat / code | 4 streams | 8 streams | accepted |
+|---|---|---|---|---|
+| MTP1 | 69 / 72 / 77 | 157 | 207 | 76% |
+| **MTP2** (3 runs) | **71–75 / 71–75 / 90–93** | **157–165** | **194–211** | 56–59% |
+| MTP3 (2 runs) | 68 / 69–71 / 85–88 | 145–147 | 192 | 42% |
+| MTP4 | 62 / 62 / 82 | 130 | 167 | 32% |
+
+Acceptance by draft position (`tests/accept_per_position.py`, MTP3). First number: share of all drafts whose
+token at that position was kept (vLLM's per-position counters). In brackets: the same, given the previous position was
+kept.
+
+| request | position 1 | position 2 | position 3 |
+|---|---|---|---|
+| prose, no reasoning | 69% | 34% (49%) | 10% (29%) |
+| chat, no reasoning | 72% | 30% (42%) | 9% (30%) |
+| code, no reasoning | 86% | 57% (66%) | 26% (46%) |
+| prose, reasoning `low` | 66% | 29% (44%) | 9% (31%) |
+
+Each extra position is kept less often, and on this MoE every verified draft token reads its own experts: the third
+position (kept in 9-10% of drafts outside code) costs more than it returns. A head fine-tuned for several steps is the lever left on this side.
+
+Measured and not kept (MTP2 or MTP3, within noise or worse): `--async-scheduling-depth` 2 or 4 (3 kept),
+`cudagraph_mode FULL_AND_PIECEWISE` (−5 to −7% under load: decode is memory-bound), `index_share_for_mtp_iteration:false`
+(same acceptance, same speed), `--load-format instanttensor` (no faster start once the weights are in page cache).
+`draft_lm_head_quantization: fp8` does not start together with the reduced draft vocabulary (the quantized head has a
+different weight layout); with 32k rows the head is ~125 MiB per draft step, so the expected gain is about 1%.
+
 ### Prefill chunk size (`--max-num-batched-tokens`)
 
 `local-inference-lab` NVFP4, MTP3 + 32k-style vocab, GDN bf16. Prefill of a 100k-token prompt (`tests/needle_test.py`)
@@ -94,8 +129,8 @@ cp vocab/draft_vocab_en_code_32k.npy draft_vocab.npy
 #    ... or build one from text that looks like YOUR traffic (other languages, your domain)
 python3 tools/make_draft_vocab.py --size 32000 --out draft_vocab.npy my_logs.jsonl my_code.txt
 
-# 4. serve (port 8000, OpenAI-compatible) -- or: docker compose up -d (docker-compose.yml, MTP3)
-DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh            # MTP3, recommended
+# 4. serve (port 8000, OpenAI-compatible) -- or: docker compose up -d (docker-compose.yml, MTP2)
+DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh            # MTP2, recommended
 MODEL=local-inference-lab/Qwen4-35B-A3B-NVFP4 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # ~7% faster
 DRAFTER=dflash DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # sequential use only
 
@@ -130,7 +165,7 @@ gives 24–26%, the same as SGLang itself. `QWEN4_DFLASH_TAP_SHIFT` (default 1) 
   `minimal`, `medium`, `max` (HTTP 400). Map `medium` → `high` in your clients.
 - **`/v1/messages`** (Anthropic API) is not available with the Rust frontend (`VLLM_USE_RUST_FRONTEND=0` brings it back).
 - **DFlash2 needs `--block-size 864`** (the automatic block size breaks the QSA ring: "capacity 12 must divide 2240").
-- Adaptive verification does not work with the n-gram table's attention backend; `--async-scheduling-depth` must be ≥ 1;
+- Adaptive verification does not work with the n-gram table's attention backend; `--async-scheduling-depth` must be ≥ 2 (its default);
   `suffix` decoding is refused for Qwen4Exp.
 - Without reasoning (`none`), the model occasionally gets simple facts wrong; health checks use arithmetic.
 - A literal `<tool_call>` quoted in prose stays text (no false tool call), but the parser **strips the tag** from the
@@ -141,6 +176,7 @@ gives 24–26%, the same as SGLang itself. `QWEN4_DFLASH_TAP_SHIFT` (default 1) 
 - `tests/general_bench.py <label> --url http://localhost:8000` — the table above.
 - `tests/replay_load.py <label> --data your_conversations.jsonl` — replays your own agent conversations, N in parallel.
 - `tests/health_check.py` — reasoning efforts, tool call, literal tool tag, prefix-cache reuse (exit code 0 = OK).
+- `tests/accept_per_position.py <label>` — draft acceptance at each position, by request type (where the drafter falls off).
 - `tests/needle_test.py --tokens 200000` — prefill speed and needle retrieval with synthetic filler (no external data).
 
 ## Credits

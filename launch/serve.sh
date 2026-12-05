@@ -5,15 +5,20 @@
 #   DRAFTER=dflash  RadixArk DFlash2 drafter, best only for strictly sequential use (one request at a time)
 #
 # Every setting is an environment variable:
-#   MTP=3              MTP draft tokens (DRAFTER=mtp)
+#   MTP=2              MTP draft tokens (DRAFTER=mtp). 2 measured best: the head is trained for one step and
+#                      its acceptance falls fast after that (see README)
 #   DRAFT_VOCAB=       path to a reduced draft vocabulary .npy (tools/make_draft_vocab.py); empty = full vocabulary
 #   ENGRAM_DISK=1      read the 20.5 GB n-gram (Engram/PLE) table from disk instead of memory: ~2.5x KV cache
 #   MEM=0.70           --gpu-memory-utilization (counts everything in vLLM; leave room, the GB10 freezes when full)
 #   CTX=524288         max context per request
 #   KV=fp8             KV cache dtype
-#   ASYNC=3            --async-scheduling-depth (must be >= 1)
+#   ASYNC=3            --async-scheduling-depth (vLLM minimum and default: 2)
 #   SSM=bfloat16       GDN (linear attention) state dtype; the checkpoint asks float32. bf16: +5-8% decode, quality
 #                      within run-to-run noise in our token-level test (see README)
+#   SEQS=16            --max-num-seqs
+#   EXTRA_ARGS=        extra vLLM arguments, split on spaces: no JSON, use dotted keys
+#                      (e.g. --compilation-config.cudagraph_mode FULL_AND_PIECEWISE)
+#   SPEC_EXTRA=        extra speculative-config JSON fields, e.g. ',"draft_lm_head_quantization":"fp8"'
 #   BATCH=8192         --max-num-batched-tokens. vLLM puts the GB10 on its small tier (2048); 8192 measured best:
 #                      prefill ~1.6x faster, decode unchanged (16384/32768 were slower)
 #   MOE=auto           --moe-backend (auto = FlashInfer TRT-LLM here; marlin measured equal; b12x is refused because
@@ -23,8 +28,8 @@
 #    DRAFT_MODEL=RadixArk/Qwen4-35B-A3B-Dflash2
 #   IMG=qwen4-vllm:recipe (build with docker/Dockerfile)   HF_CACHE=~/.cache/huggingface   CACHE_DIR=~/.cache/qwen4-vllm (vLLM/FlashInfer/Triton compile caches)
 set -euo pipefail
-DRAFTER=${DRAFTER:-mtp}; MTP=${MTP:-3}; DRAFT_VOCAB=${DRAFT_VOCAB:-}; ENGRAM_DISK=${ENGRAM_DISK:-1}
-MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}; BATCH=${BATCH:-8192}
+DRAFTER=${DRAFTER:-mtp}; MTP=${MTP:-2}; DRAFT_VOCAB=${DRAFT_VOCAB:-}; ENGRAM_DISK=${ENGRAM_DISK:-1}
+MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}; BATCH=${BATCH:-8192}; SEQS=${SEQS:-16}; EXTRA_ARGS=${EXTRA_ARGS:-}; SPEC_EXTRA=${SPEC_EXTRA:-}
 PORT=${PORT:-8000}; NAME=${NAME:-qwen4}; IMG=${IMG:-qwen4-vllm:recipe}
 MODEL=${MODEL:-RadixArk/Qwen4-35B-A3B-NVFP4}; DRAFT_MODEL=${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}
 HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}; CACHE_DIR=${CACHE_DIR:-$HOME/.cache/qwen4-vllm}
@@ -33,7 +38,7 @@ ARGS=(); ENV=(); VOL=()
 [ "$ENGRAM_DISK" = 1 ] && ARGS+=(--engram-config '{"disk_offload":true}')
 case "$DRAFTER" in
   mtp)
-    SPEC="{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"index_share_for_mtp_iteration\":true}"
+    SPEC="{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"index_share_for_mtp_iteration\":true$SPEC_EXTRA}"
     [ -n "$DRAFT_VOCAB" ] && ENV+=(-e VLLM_MTP_DRAFT_VOCAB=/opt/draft_vocab.npy) ;;
   dflash)
     # 1 anchor + 7 drafted tokens (the drafter's block size). The QSA ring needs an explicit block size here.
@@ -54,9 +59,9 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
   -e VLLM_USE_RUST_FRONTEND=1 "${ENV[@]}" \
   "$IMG" "$MODEL" --served-model-name qwen4-35b-a3b --host 0.0.0.0 --port 8000 --trust-remote-code \
   --enable-prefix-caching --enable-prompt-tokens-details --tensor-parallel-size 1 \
-  --gpu-memory-utilization "$MEM" --max-model-len "$CTX" --max-num-seqs 16 --async-scheduling-depth "$ASYNC" \
+  --gpu-memory-utilization "$MEM" --max-model-len "$CTX" --max-num-seqs "$SEQS" --async-scheduling-depth "$ASYNC" \
   --kv-cache-dtype "$KV" --attention-config.indexer_kv_dtype fp8 --mamba-ssm-cache-dtype "$SSM" --moe-backend "$MOE" --max-num-batched-tokens "$BATCH" \
   --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 "${ARGS[@]}" \
-  --speculative-config "$SPEC" >/dev/null
+  --speculative-config "$SPEC" $EXTRA_ARGS >/dev/null
 echo "$NAME started on :$PORT (DRAFTER=$DRAFTER DRAFT_VOCAB=${DRAFT_VOCAB:-none} ENGRAM_DISK=$ENGRAM_DISK SSM=$SSM MOE=$MOE MEM=$MEM CTX=$CTX)"
 echo "follow: docker logs -f $NAME   (first start compiles kernels and can take several minutes)"
