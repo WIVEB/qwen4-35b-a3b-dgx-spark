@@ -18,7 +18,7 @@
 #   LM_HEAD_INT8=0     1 = INT8 weight-only target lm_head (patches/lmhead): half the head's bytes per step
 #   SEQS=16            --max-num-seqs
 #   EXTRA_ARGS=        extra vLLM arguments, split on spaces: no JSON, use dotted keys
-#                      (e.g. --compilation-config.cudagraph_mode FULL_AND_PIECEWISE)
+#                      (e.g. --compilation-config.cudagraph_mode FULL_DECODE_ONLY)
 #   SPEC_EXTRA=        extra speculative-config JSON fields, e.g. ',"draft_lm_head_quantization":"fp8"'
 #   BATCH=8192         --max-num-batched-tokens. vLLM puts the GB10 on its small tier (2048); 8192 measured best:
 #                      prefill ~1.6x faster, decode unchanged (16384/32768 were slower)

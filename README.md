@@ -14,7 +14,8 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 - **A reduced draft vocabulary is the biggest single lever for MTP**: with the public English+code list shipped in
   `vocab/` (32k ids): **+31–50% single-stream, +20–25% under load**, outputs unchanged. For other languages or your own
   traffic, build one with `tools/make_draft_vocab.py`.
-- **Put the n-gram (Engram) table on disk**: the KV cache goes from ~1.8M to ~4.5M tokens; the speed difference stayed within our measurement noise.
+- **Put the n-gram (Engram) table on disk**: the KV cache goes from ~1.8M to ~4.5M tokens, and it was also faster than keeping
+  the table in memory at the same GPU clock (decode 80 vs 60 tok/s at 1k context, 82 vs 72 at 100k).
 - **Store the GDN state in bf16** (`--mamba-ssm-cache-dtype bfloat16`; the checkpoint asks float32): +5–8%, quality
   within run-to-run noise in our token-level test. Default in `launch/serve.sh`.
 - **Set `--max-num-batched-tokens 8192`.** vLLM deliberately puts the GB10 on its small tier (2048 tokens per prefill
@@ -23,6 +24,8 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
   token is kept ~47% of the time when the first was, a third only ~29%. MTP2 beat MTP3 in every run: +3–5% single-stream, ~+10% at
   4 streams, ~+7% at 8 (tables below were measured with MTP3). Default in `launch/serve.sh`.
 - **Run the memory watchdog.** The GB10 does not OOM-kill: it freezes.
+- **Expect thermal throttling on long prefills.** A 200k–400k prompt heats the box to ~83 C and the GPU clock drops from
+  ~2,500 to as low as 1,400 MHz; benchmark with the clock guard (`--wait-clock`, see below) or numbers drift by 10–15%.
 
 ## Results
 
@@ -97,7 +100,7 @@ Each extra position is kept less often, and on this MoE every verified draft tok
 position (kept in 9-10% of drafts outside code) costs more than it returns. A head fine-tuned for several steps is the lever left on this side.
 
 Measured and not kept (MTP2 or MTP3, within noise or worse): `--async-scheduling-depth` 2 or 4 (3 kept),
-`cudagraph_mode FULL_AND_PIECEWISE` (−5 to −7% under load: decode is memory-bound), `index_share_for_mtp_iteration:false`
+`cudagraph_mode FULL_AND_PIECEWISE` (already vLLM's default here, so that run only measured run-to-run noise), `index_share_for_mtp_iteration:false`
 (same acceptance, same speed), `--load-format instanttensor` (no faster start once the weights are in page cache).
 `draft_lm_head_quantization: fp8` does not start together with the reduced draft vocabulary (the quantized head has a
 different weight layout); with 32k rows the head is ~125 MiB per draft step, so the expected gain is about 1%.
@@ -120,6 +123,26 @@ Code is faster in both runs (+9%); elsewhere the mean is +2–7%, within run-to-
 conversations is unchanged: top-1 agreement with the bf16 head 83.3 / 74.3 / 72.4% (long after 4k / long before 4k /
 short) vs 83.3 / 74.4 / 72.3% between two bf16 runs. Costs ~0.5 GB of memory (the bf16 head is kept for the reduced draft
 vocabulary). Off by default until we have more runs.
+
+### Long context, 16 streams and thermals
+
+`local-inference-lab` NVFP4, MTP2, public 32k draft vocabulary, INT8 `lm_head`, GDN bf16, chunk 8192. Every section
+waited for the GPU clock plateau (`--wait-clock 2350`, 180 s max) and records the mean/min clock
+(`tests/gpu_clock.py`). Raw data: `results/gx10-long-context-thermal-2026-12-05.jsonl`.
+
+| context | prefill tok/s | decode tok/s (1 stream) | GPU clock mean / min |
+|---|---|---|---|
+| 1k | — | 80 | 2,485 / 2,431 MHz |
+| 50k | 6,481 | 77 | 2,476 / 2,457 MHz |
+| 100k | 6,380 | 82 | 2,448 / 2,398 MHz |
+| 200k | 5,858 | 72 | 2,195 / 1,761 MHz |
+| 418k | 4,944 | 71 | 1,975 / 1,391 MHz |
+
+Decode does not slow down with context up to 100k (the QSA sparse attention does its job); past 200k the long prefill
+heats the box and the clock drops, which explains most of the remaining loss. Same settings, short prompts at full
+clock: 79 / 89 / 93 tok/s single stream (prose / chat / code), 175 / 231 / **344** tok/s total at 4 / 8 / 16 streams.
+MTP1 overtakes MTP2 only at 16 streams (369 vs 344 tok/s; 168 vs 175 at 4, 218 vs 231 at 8). Measured and not kept:
+the n-gram table in memory (slower, see TL;DR) and `--kernel-config.sparse_indexer_topk_backend persistent` (same speed).
 
 ### Prefill chunk size (`--max-num-batched-tokens`)
 
@@ -193,10 +216,12 @@ gives 24–26%, the same as SGLang itself. `QWEN4_DFLASH_TAP_SHIFT` (default 1) 
 
 ## Benchmarks you can rerun
 
-- `tests/general_bench.py <label> --url http://localhost:8000` — the table above.
+- `tests/general_bench.py <label> --url http://localhost:8000 [--streams 4,8,16] [--wait-clock 2350]` — the tables above;
+  run it on the server's host so `--wait-clock` can read the GPU clock.
 - `tests/replay_load.py <label> --data your_conversations.jsonl` — replays your own agent conversations, N in parallel.
 - `tests/health_check.py` — reasoning efforts, tool call, literal tool tag, prefix-cache reuse (exit code 0 = OK).
 - `tests/accept_per_position.py <label>` — draft acceptance at each position, by request type (where the drafter falls off).
+- `tests/long_context_bench.py <label> --lengths 1000,100000,200000 --wait-clock 2350` — prefill and decode vs context length.
 - `tests/needle_test.py --tokens 200000` — prefill speed and needle retrieval with synthetic filler (no external data).
 
 ## Credits
