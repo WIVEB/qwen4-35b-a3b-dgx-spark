@@ -1,0 +1,39 @@
+{
+  "vocab_size_full": 248320,
+  "num_special_or_added_tokens": 33,
+  "draft_vocab_48k_size": 48032,
+  "draft_vocab_32k_size": 32032,
+  "counting_corpus_total_tokens": 100106829,
+  "coverage_pct_held_out": {
+    "general_en": {
+      "held_out_tokens": 257604,
+      "counted_tokens": 25002118,
+      "coverage_48k": 0.98541171720936,
+      "coverage_32k": 0.9648763217962454
+    },
+    "chat_en": {
+      "held_out_tokens": 3014295,
+      "counted_tokens": 25020112,
+      "coverage_48k": 0.988730366470435,
+      "coverage_32k": 0.9730397986925633
+    },
+    "code": {
+      "held_out_tokens": 3027362,
+      "counted_tokens": 25069821,
+      "coverage_48k": 0.9504634728189096,
+      "coverage_32k": 0.9221464099767388
+    },
+    "agentic": {
+      "held_out_tokens": 3011810,
+      "counted_tokens": 25014778,
+      "coverage_48k": 0.9945972687520129,
+      "coverage_32k": 0.9873790179327381
+    },
+    "french_not_in_training_corpus": {
+      "held_out_tokens": 3045118,
+      "counted_tokens": 0,
+      "coverage_48k": 0.7487062898711971,
+      "coverage_32k": 0.6967775961391316
+    }
+  }
+}

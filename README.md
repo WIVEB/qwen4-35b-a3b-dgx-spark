@@ -11,8 +11,9 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 - **Pick the drafter by concurrency, not by number of users.** An agentic coding setup (sub-agents, parallel tool
   calls) keeps 4–8 requests in flight even for one person: use the **native MTP head (3 tokens) with a reduced draft
   vocabulary**. DFlash2 only pays off for strictly sequential use (plain chat, one-shot code generation).
-- **A reduced draft vocabulary is the biggest single lever for MTP**: +32–35% single-stream, +13–17% under load, outputs
-  unchanged. Build yours from your own traffic with `tools/make_draft_vocab.py`.
+- **A reduced draft vocabulary is the biggest single lever for MTP**: with the public English+code list shipped in
+  `vocab/` (32k ids): **+31–50% single-stream, +20–25% under load**, outputs unchanged. For other languages or your own
+  traffic, build one with `tools/make_draft_vocab.py`.
 - **Put the n-gram (Engram) table on disk**: the KV cache goes from ~1.8M to ~4.5M tokens; the speed difference stayed within our measurement noise.
 - **Store the GDN state in bf16** (`--mamba-ssm-cache-dtype bfloat16`; the checkpoint asks float32): +5–8%, quality
   within run-to-run noise in our token-level test. Default in `launch/serve.sh`.
@@ -21,7 +22,9 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 ## Results
 
 One GB10 (ASUS Ascent GX10), `RadixArk/Qwen4-35B-A3B-NVFP4`, FP8 KV cache, 512k context, `tests/general_bench.py`
-(English prompts, 600 output tokens). Tokens/s of decode. Single stream = greedy, no reasoning.
+(English prompts, 600 output tokens). Tokens/s of decode. Single stream = greedy, no reasoning. Measured with the GDN
+state in float32 (the current bf16 default is 5–8% faster) and a 48k reduced vocabulary built from our own traffic
+(English, French, code; not published — see `vocab/` for the public list and its numbers).
 
 | | MTP3 | **MTP3 + reduced vocab** | DFlash2 | DFlash2 + reduced vocab |
 |---|---|---|---|---|
@@ -71,8 +74,10 @@ docker build -t qwen4-vllm:recipe -f docker/Dockerfile .
 hf download RadixArk/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2        # only for DRAFTER=dflash
 
-# 3. optional but recommended: a reduced draft vocabulary built from text that looks like YOUR traffic
-python3 tools/make_draft_vocab.py --size 48000 --out draft_vocab.npy my_logs.jsonl my_code.txt
+# 3. reduced draft vocabulary: the public English+code list ships in vocab/ ...
+cp vocab/draft_vocab_en_code_32k.npy draft_vocab.npy
+#    ... or build one from text that looks like YOUR traffic (other languages, your domain)
+python3 tools/make_draft_vocab.py --size 32000 --out draft_vocab.npy my_logs.jsonl my_code.txt
 
 # 4. serve (port 8000, OpenAI-compatible) -- or: docker compose up -d (docker-compose.yml, MTP3)
 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh            # MTP3, recommended
@@ -129,7 +134,7 @@ RadixArk (NVFP4 checkpoint, DFlash2 drafter), the vLLM and SGLang teams, and the
 showed the way (rnijhara, tonyd2wild, LowKey88). FR-Spec for the reduced draft vocabulary idea.
 
 AI assistance (Claude) was used to write the patches, run the measurements and draft this README; every number was
-measured on our hardware and every change was reviewed by the author.
+measured on our hardware and the results were reviewed by the author.
 
 ## License
 
