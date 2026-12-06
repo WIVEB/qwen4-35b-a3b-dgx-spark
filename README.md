@@ -8,6 +8,16 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
 
 ## TL;DR
 
+Headline decode and prefill throughput on one GB10 (ASUS Ascent GX10, 512k max context, FP8 KV cache; all numbers from `results/`):
+
+| Stack (1× NVIDIA GB10, 512k ctx, FP8 KV) | 1 stream (prose / chat / code) | 4 streams | 8 streams | Prefill (100k) |
+|---|---|---|---|---|
+| Stock vLLM (`RadixArk`, MTP3, no patches) | 44 / 36 / 54 tok/s | 106 | 154 | ~3,900 tok/s |
+| Recipe defaults (`local-inference-lab`, MTP2, 32k vocab, bf16 GDN, chunk 8192) | 71–75 / 71–75 / 90–93 tok/s | 157–165 | 194–211 | 6,217–6,380 tok/s |
+| + opt-in INT8 Marlin (`LM_HEAD_INT8=1 DRAFT_LM_HEAD_INT8=1 MTP_INT8=1`, 48k) | **86 / 78–81 / 105 tok/s** | **177–178** | **254** | **6,380 tok/s** |
+
+*(16 concurrent streams: **344 tok/s** total with MTP2 / **369 tok/s** with MTP1; KV cache: **56.9 GiB** / ~4.5M+ tokens with `MTP_INT8=1` and Engram on disk.)*
+
 - **Pick the drafter by concurrency, not by number of users.** An agentic coding setup (sub-agents, parallel tool
   calls) keeps 4–8 requests in flight even for one person: use the **native MTP head (2 tokens) with a reduced draft
   vocabulary**. DFlash2 only pays off for strictly sequential use (plain chat, one-shot code generation).
@@ -22,7 +32,11 @@ It runs in production on our box for a multi-agent assistant (kanban workers, su
   chunk); 8192 made prefill ~1.6x faster (6,200 tok/s on a 100k prompt) with no decode loss. Default in `launch/serve.sh`.
 - **Draft 2 tokens, not 3.** Qwen4's MTP head is trained for one step; reused for later steps, on prose, a second drafted
   token is kept ~47% of the time when the first was, a third only ~29%. MTP2 beat MTP3 in every run: +3–5% single-stream, ~+10% at
-  4 streams, ~+7% at 8 (tables below were measured with MTP3). Default in `launch/serve.sh`.
+  4 streams, ~+7% at 8 (the initial drafter-comparison table below was measured with MTP3; later sections use MTP2). Default in `launch/serve.sh`.
+- **Optional INT8 Marlin (`LM_HEAD_INT8=1`, `DRAFT_LM_HEAD_INT8=1`, `MTP_INT8=1`):** quantizes the target `lm_head`,
+  the sliced MTP draft head, and the entire bf16 MTP draft layer (7 dense linears + 256 MoE experts) at load time
+  through Marlin W8A16. `DRAFT_LM_HEAD_INT8` and `MTP_INT8` are mathematically lossless (target weights untouched) and
+  push 8-stream decode to **254 tok/s** while freeing **+0.93 GiB** of KV cache.
 - **Run the memory watchdog.** The GB10 does not OOM-kill: it freezes.
 - **Expect thermal throttling on long prefills.** A 200k–400k prompt heats the box to ~83 C and the GPU clock drops from
   ~2,500 to as low as 1,400 MHz; benchmark with the clock guard (`--wait-clock`, see below) or numbers drift by 10–15%.
@@ -110,7 +124,7 @@ chat, and 8 streams (197 vs 218 tok/s): MTP2 remains the right default. Also tes
 `torch.compile`, so vLLM drops piecewise prefill graphs (`FULL_DECODE_ONLY`) and falls back from `vllm_c` to native
 `rms_norm`/`rotary_embedding`.
 
-### INT8 target `lm_head` (optional, `LM_HEAD_INT8=1`)
+### INT8 Marlin heads and MTP layer (optional)
 
 The target's output head (248,320 x 2,048) stays bf16 in both NVFP4 checkpoints: ~1 GB read on every decode step.
 `patches/lmhead` quantizes it at load time to INT8, one scale per vocabulary row, and runs it through vLLM's GPTQ-Marlin
@@ -200,6 +214,7 @@ python3 tools/make_draft_vocab.py --size 32000 --out draft_vocab.npy my_logs.jso
 # 4. serve (port 8000, OpenAI-compatible) -- or: docker compose up -d (docker-compose.yml, MTP2)
 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh            # MTP2, recommended
 MODEL=local-inference-lab/Qwen4-35B-A3B-NVFP4 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # ~7% faster
+MODEL=local-inference-lab/Qwen4-35B-A3B-NVFP4 DRAFT_VOCAB=$PWD/draft_vocab.npy LM_HEAD_INT8=1 DRAFT_LM_HEAD_INT8=1 MTP_INT8=1 launch/serve.sh  # fastest (opt-in INT8 Marlin)
 DRAFTER=dflash DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # sequential use only
 
 # 5. memory watchdog (restarts the container before the box freezes)
