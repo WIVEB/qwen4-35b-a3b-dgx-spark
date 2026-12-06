@@ -103,7 +103,12 @@ Measured and not kept (MTP2 or MTP3, within noise or worse): `--async-scheduling
 `cudagraph_mode FULL_AND_PIECEWISE` (already vLLM's default here, so that run only measured run-to-run noise), `index_share_for_mtp_iteration:false`
 (same acceptance, same speed), `--load-format instanttensor` (no faster start once the weights are in page cache).
 `draft_lm_head_quantization: fp8` does not start together with the reduced draft vocabulary (the quantized head has a
-different weight layout); with 32k rows the head is ~125 MiB per draft step, so the expected gain is about 1%.
+different weight layout); `DRAFT_LM_HEAD_INT8=1` (below) solves that through Marlin W8A16. Even with the 2x smaller
+INT8 draft head (94 MiB at 48k rows), MTP3 beat MTP2 only on pure code (107.7 tok/s greedy) while losing on prose,
+chat, and 8 streams (197 vs 218 tok/s): MTP2 remains the right default. Also tested and rejected: forcing
+`torch.compile` (`VLLM_USE_BREAKABLE_CUDAGRAPH=0` + `--compilation-config.mode 3`) — `Qwen4Exp` does not support
+`torch.compile`, so vLLM drops piecewise prefill graphs (`FULL_DECODE_ONLY`) and falls back from `vllm_c` to native
+`rms_norm`/`rotary_embedding`.
 
 ### INT8 target `lm_head` (optional, `LM_HEAD_INT8=1`)
 
@@ -123,6 +128,12 @@ Code is faster in both runs (+9%); elsewhere the mean is +2–7%, within run-to-
 conversations is unchanged: top-1 agreement with the bf16 head 83.3 / 74.3 / 72.4% (long after 4k / long before 4k /
 short) vs 83.3 / 74.4 / 72.3% between two bf16 runs. Costs ~0.5 GB of memory (the bf16 head is kept for the reduced draft
 vocabulary). Off by default until we have more runs.
+
+`DRAFT_LM_HEAD_INT8=1` (`VLLM_MTP_DRAFT_INT8=1`, inside `patches/frspec/patch_mtp_draft_vocab.py`) applies the same
+Marlin W8A16 quantization to the sliced MTP draft head (`188 -> 94 MiB` per draft step at 48k rows, `125 -> 62 MiB` at
+32k) and frees the temporary bf16 slice right after repacking. Outputs remain identical because the target model still
+verifies every drafted token. Initial runs on kernel `7.0.0-1027-nvidia` + performance cores reached 84–90 / 81–82 /
+104 tok/s single stream (prose / chat / code); off by default pending clean alternating runs.
 
 ### Long context, 16 streams and thermals
 
@@ -187,7 +198,7 @@ All settings are environment variables documented at the top of `launch/serve.sh
 
 | Patch | Purpose |
 |---|---|
-| `frspec/patch_mtp_draft_vocab.py` | The MTP draft step scores only the ids in `DRAFT_VOCAB` (970 → 188 MiB read per drafted token with 48k ids). The target still verifies on the full vocabulary: outputs are identical. Idea from FR-Spec (frequency-ranked speculative sampling). |
+| `frspec/patch_mtp_draft_vocab.py` | The MTP draft step scores only the ids in `DRAFT_VOCAB` (970 → 188 MiB read per drafted token with 48k ids, or → 94 MiB with `DRAFT_LM_HEAD_INT8=1` via Marlin W8A16). The target still verifies on the full vocabulary: outputs are identical. Idea from FR-Spec (frequency-ranked speculative sampling). |
 | `lmhead/patch_lm_head_int8.py` | INT8 weight-only target `lm_head` through Marlin, quantized after the weights load (`LM_HEAD_INT8=1`). |
 | `dflash/01_qwen4exp_allowlist_dflash.py` | Allows `dflash` for Qwen4Exp (upstream only allows MTP and n-gram). |
 | `dflash/02b_…` | Verification only: an older None-dereference is fixed upstream. |
@@ -213,6 +224,14 @@ gives 24–26%, the same as SGLang itself. `QWEN4_DFLASH_TAP_SHIFT` (default 1) 
 - Without reasoning (`none`), the model occasionally gets simple facts wrong; health checks use arithmetic.
 - A literal `<tool_call>` quoted in prose stays text (no false tool call), but the parser **strips the tag** from the
   content. `tests/health_check.py` warns about it.
+- **Kernel 7.0 (`DGX OS 7.6.0`) CPU placement:** pinning vLLM to the efficiency cores (`0-4,10-14`) loses ~20% on
+  single-stream decode (63 vs 80 tok/s prose, 81 vs 99 code) while 8-stream throughput is unchanged. Keep
+  `--cpuset-cpus 5-9,15-19` as in `launch/serve.sh`.
+- **24/7 stability on GB10 (EC mailbox & watchdogs):** Linux's 11-minute NTP RTC sync writes through UEFI `rtc-efi` to
+  the same EC mailbox (`FF-A 0x8003`) used by ACPI/fan traffic without serialization. Switch to `chrony` with `rtcsync`
+  commented out, and arm the `sbsa-gwdt` hardware watchdog (`RuntimeWatchdogSec=30s`) plus `kernel.panic_on_rcu_stall=1`.
+  Note also that kernel `7.0.0-1027-nvidia` builds `nvidia-ffa-ec` in-tree and binds `arm-ffa-17` (`dgx_ec_oem_uuid`),
+  which conflicts with community fan drivers' stale-pending recovery path.
 
 ## Benchmarks you can rerun
 
