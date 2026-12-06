@@ -132,8 +132,23 @@ vocabulary). Off by default until we have more runs.
 `DRAFT_LM_HEAD_INT8=1` (`VLLM_MTP_DRAFT_INT8=1`, inside `patches/frspec/patch_mtp_draft_vocab.py`) applies the same
 Marlin W8A16 quantization to the sliced MTP draft head (`188 -> 94 MiB` per draft step at 48k rows, `125 -> 62 MiB` at
 32k) and frees the temporary bf16 slice right after repacking. Outputs remain identical because the target model still
-verifies every drafted token. Initial runs on kernel `7.0.0-1027-nvidia` + performance cores reached 84–90 / 81–82 /
-104 tok/s single stream (prose / chat / code); off by default pending clean alternating runs.
+verifies every drafted token. `MTP_INT8=1` (`VLLM_MTP_INT8=1`, `patches/mtp/patch_mtp_layer_int8.py`) goes one step further on the draft side:
+in both NVFP4 checkpoints the entire MTP layer (7 dense projections + 256 routed MoE experts, ~1.7 GB) stays
+unquantized bf16. Quantizing those 7 linears and 256 experts to INT8 Marlin W8A16 at load time frees the bf16 copies
+(`1,536 -> 768 MiB` for the MTP MoE, `+0.93 GiB` KV cache: `56.00 -> 56.93 GiB`) with zero possible output drift
+(target weights are untouched).
+
+Back-to-back isolated runs on kernel `7.0.0-1027-nvidia`, performance cores (`5-9,15-19`), `MTP2`, 48k vocab,
+`LM_HEAD_INT8=1`, `DRAFT_LM_HEAD_INT8=1`, GPU clock locked at 2,520–2,522 MHz (`results/gx10-mtp-int8-2026-12-06.jsonl`):
+
+| | 1 stream prose / chat / code (greedy) | 4 streams | 8 streams | accepted | KV cache |
+|---|---|---|---|---|---|
+| `DRAFT_LM_HEAD_INT8=1` (bf16 MTP layer) | 84.6 / 80.7 / 101.4 | 178.3 | 234.9 | 2.15 tok/step | 56.00 GiB |
+| + **`MTP_INT8=1`** (INT8 MTP layer) | **86.2** / 77.5 / **104.9** | 177.4 | **253.6 (+8.0%)** | 2.14 tok/step | **56.93 GiB** |
+
+The biggest win is under concurrency (`+18.7 tok/s` at 8 streams, max temp `63.0 -> 60.6 °C`), where 8 active requests
+previously read dozens of unquantized bf16 MTP experts twice per step. Both `DRAFT_LM_HEAD_INT8` and `MTP_INT8` are
+opt-in (`0` by default).
 
 ### Long context, 16 streams and thermals
 
@@ -200,6 +215,7 @@ All settings are environment variables documented at the top of `launch/serve.sh
 |---|---|
 | `frspec/patch_mtp_draft_vocab.py` | The MTP draft step scores only the ids in `DRAFT_VOCAB` (970 → 188 MiB read per drafted token with 48k ids, or → 94 MiB with `DRAFT_LM_HEAD_INT8=1` via Marlin W8A16). The target still verifies on the full vocabulary: outputs are identical. Idea from FR-Spec (frequency-ranked speculative sampling). |
 | `lmhead/patch_lm_head_int8.py` | INT8 weight-only target `lm_head` through Marlin, quantized after the weights load (`LM_HEAD_INT8=1`). |
+| `mtp/patch_mtp_layer_int8.py` | INT8 weight-only MTP draft layer (7 dense linears + 256 MoE experts, 1,536 → 768 MiB) through Marlin W8A16 (`MTP_INT8=1`, lossless). |
 | `dflash/01_qwen4exp_allowlist_dflash.py` | Allows `dflash` for Qwen4Exp (upstream only allows MTP and n-gram). |
 | `dflash/02b_…` | Verification only: an older None-dereference is fixed upstream. |
 | `dflash/03b_qwen4exp_aux_hidden_states_capture.py` | Feeds the DFlash2 drafter the hidden states it was trained on. |
