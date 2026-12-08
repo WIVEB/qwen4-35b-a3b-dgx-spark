@@ -13,6 +13,9 @@ With VLLM_MTP_DRAFT_INT8=1, the sliced draft head is also quantized to INT8 (one
 and run through vLLM's GPTQ-Marlin W8A16 kernel (188 -> 94 MiB at 48k rows, 125 -> 62 MiB at 32k),
 freeing the temporary bf16 slice immediately after repacking.
 
+A head the checkpoint quantizes to MXFP8 (local-inference-lab's QAD release) is sliced first, then only the kept rows
+are dequantized to bf16 (the scales are un-swizzled from FlashInfer's F8_128x4 layout).
+
 usage: patch_mtp_draft_vocab.py <path to vllm/models/qwen4_exp/nvidia/mtp.py>
 Inert unless VLLM_MTP_DRAFT_VOCAB is set at runtime.
 """
@@ -58,6 +61,24 @@ def _dv_quantize_marlin_int8(wk: torch.Tensor):
     return qw, s, zp, ws, n_pad, k, n_valid, dtype
 
 
+def _dv_dequant_mxfp8_rows(head, ids: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """bf16 copy of the kept rows of an MXFP8 head (checkpoints that quantize lm_head, e.g. the QAD release).
+
+    After loading, FlashInfer's CUTLASS MXFP8 kernel keeps the weight as [N, K] but stores the E8M0 scales flat,
+    in its F8_128x4 swizzled layout (swizzle_mxfp8_scale); undo that, then dequantize only the kept rows.
+    """
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE, dequant_mxfp8_to_bf16)
+
+    n_rows, k_in = head.weight.shape
+    sc = head.weight_scale
+    if sc.dim() == 1:
+        mt, kt = (n_rows + 127) // 128, (k_in + 127) // 128
+        sc = sc.view(mt, kt, 32, 4, 4).transpose(1, 3).reshape(mt * 128, kt * 4)
+    sc = sc[:, : k_in // MXFP8_BLOCK_SIZE].index_select(0, ids).view(torch.uint8)
+    return dequant_mxfp8_to_bf16(rows, sc).contiguous()
+
+
 def _dv_compute_logits(self, hidden_states: torch.Tensor, spec_step_idx: int = 0):
     st = getattr(self, "_dv_state", None)
     if st is None:
@@ -70,6 +91,8 @@ def _dv_compute_logits(self, hidden_states: torch.Tensor, spec_step_idx: int = 0
         vocab = int(getattr(self.logits_processor, "org_vocab_size", w.shape[0]))
         ids = ids[(ids >= 0) & (ids < vocab)]
         wk = w.index_select(0, ids).contiguous()
+        if wk.dtype == torch.float8_e4m3fn:
+            wk = _dv_dequant_mxfp8_rows(head, ids, wk)
         if _dv_os.environ.get("VLLM_MTP_DRAFT_INT8") == "1":
             from vllm.model_executor.layers.quantization.utils.marlin_utils import apply_gptq_marlin_linear
             from vllm.scalar_type import scalar_types

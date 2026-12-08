@@ -6,6 +6,7 @@ large share of a memory-bound step on the GB10. With VLLM_LM_HEAD_INT8=1 the hea
 with one scale per vocabulary row (symmetric, uint8b128) and computed by vLLM's GPTQ-Marlin W8A16 kernel: half the
 bytes, activations stay bf16. The bf16 weight is kept (the MTP drafter's reduced vocabulary slices it), so this costs
 ~0.5 GB of memory. A drafter that shares the module (MTP without a reduced vocabulary) also uses the INT8 head.
+A head the checkpoint already quantizes (MXFP8 in local-inference-lab's QAD release) is left as is.
 
 usage: patch_lm_head_int8.py <path to vllm/models/qwen4_exp/nvidia/model.py>
 Inert unless VLLM_LM_HEAD_INT8=1 at runtime.
@@ -73,8 +74,10 @@ def _lh_wrap_init(cls):
 
     def __init__(self, *args, **kwargs):
         orig(self, *args, **kwargs)
-        if isinstance(getattr(self, "lm_head", None), ParallelLMHead):
-            self.lm_head.quant_method = _LmHeadInt8Method()
+        head = getattr(self, "lm_head", None)
+        # Only a bf16 head: a checkpoint that already quantizes it (e.g. MXFP8 in the QAD release) keeps its own method.
+        if isinstance(head, ParallelLMHead) and type(head.quant_method) is _LhBase:
+            head.quant_method = _LmHeadInt8Method()
 
     cls.__init__ = __init__
 

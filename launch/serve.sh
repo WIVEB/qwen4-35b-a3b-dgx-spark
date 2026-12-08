@@ -18,6 +18,8 @@
 #   LM_HEAD_INT8=0     1 = INT8 weight-only target lm_head (patches/lmhead): half the head's bytes per step
 #   DRAFT_LM_HEAD_INT8=0  1 = INT8 weight-only MTP draft head (requires DRAFT_VOCAB; 188->94 MiB at 48k, 125->62 at 32k)
 #   MTP_INT8=0         1 = INT8 weight-only MTP draft layer (7 linears + 256 MoE experts, 1536->768 MiB, lossless)
+#   QUANT_LM_HEAD=0    1 = load the checkpoint's own quantized lm_head (patches/qad); required for the QAD release
+#                      (local-inference-lab rev ec22828e+, MXFP8 head). Leave 0 for bf16-head checkpoints.
 #   SEQS=16            --max-num-seqs
 #   EXTRA_ARGS=        extra vLLM arguments, split on spaces: no JSON, use dotted keys
 #                      (e.g. --compilation-config.cudagraph_mode FULL_DECODE_ONLY)
@@ -32,13 +34,14 @@
 #   IMG=qwen4-vllm:recipe (build with docker/Dockerfile)   HF_CACHE=~/.cache/huggingface   CACHE_DIR=~/.cache/qwen4-vllm (vLLM/FlashInfer/Triton compile caches)
 set -euo pipefail
 DRAFTER=${DRAFTER:-mtp}; MTP=${MTP:-2}; DRAFT_VOCAB=${DRAFT_VOCAB:-}; ENGRAM_DISK=${ENGRAM_DISK:-1}
-MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}; BATCH=${BATCH:-8192}; SEQS=${SEQS:-16}; LM_HEAD_INT8=${LM_HEAD_INT8:-0}; DRAFT_LM_HEAD_INT8=${DRAFT_LM_HEAD_INT8:-0}; MTP_INT8=${MTP_INT8:-0}; EXTRA_ARGS=${EXTRA_ARGS:-}; SPEC_EXTRA=${SPEC_EXTRA:-}
+MEM=${MEM:-0.70}; CTX=${CTX:-524288}; KV=${KV:-fp8}; ASYNC=${ASYNC:-3}; SSM=${SSM:-bfloat16}; MOE=${MOE:-auto}; BATCH=${BATCH:-8192}; SEQS=${SEQS:-16}; LM_HEAD_INT8=${LM_HEAD_INT8:-0}; DRAFT_LM_HEAD_INT8=${DRAFT_LM_HEAD_INT8:-0}; MTP_INT8=${MTP_INT8:-0}; QUANT_LM_HEAD=${QUANT_LM_HEAD:-0}; EXTRA_ARGS=${EXTRA_ARGS:-}; SPEC_EXTRA=${SPEC_EXTRA:-}
 PORT=${PORT:-8000}; NAME=${NAME:-qwen4}; IMG=${IMG:-qwen4-vllm:recipe}
 MODEL=${MODEL:-RadixArk/Qwen4-35B-A3B-NVFP4}; DRAFT_MODEL=${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}
 HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}; CACHE_DIR=${CACHE_DIR:-$HOME/.cache/qwen4-vllm}
 
 ARGS=(); ENV=(); VOL=()
 [ "$LM_HEAD_INT8" = 1 ] && ENV+=(-e VLLM_LM_HEAD_INT8=1)
+[ "$QUANT_LM_HEAD" = 1 ] && ENV+=(-e VLLM_QUANTIZED_LM_HEAD=1)
 [ "$ENGRAM_DISK" = 1 ] && ARGS+=(--engram-config '{"disk_offload":true}')
 case "$DRAFTER" in
   mtp)

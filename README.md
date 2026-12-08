@@ -30,9 +30,17 @@ Headline decode and prefill throughput on one GB10 (ASUS Ascent GX10, 512k max c
   within run-to-run noise in our token-level test. Default in `launch/serve.sh`.
 - **Set `--max-num-batched-tokens 8192`.** vLLM deliberately puts the GB10 on its small tier (2048 tokens per prefill
   chunk); 8192 made prefill ~1.6x faster (6,200 tok/s on a 100k prompt) with no decode loss. Default in `launch/serve.sh`.
-- **Draft 2 tokens, not 3.** Qwen4's MTP head is trained for one step; reused for later steps, on prose, a second drafted
-  token is kept ~47% of the time when the first was, a third only ~29%. MTP2 beat MTP3 in every run: +3–5% single-stream, ~+10% at
-  4 streams, ~+7% at 8 (the initial drafter-comparison table below was measured with MTP3; later sections use MTP2). Default in `launch/serve.sh`.
+- **Draft 2 tokens with the original MTP head, 3 with Qwen's updated one.** The NVFP4 checkpoints ship Qwen4's
+  original MTP head, trained for one step: on prose a second drafted token is kept ~47% of the time when the first
+  was, a third only ~29%, and MTP2 beat MTP3 in every run (+3–5% single-stream, ~+10% at 4 streams, ~+7% at 8; the
+  initial drafter-comparison table below was measured with MTP3). Qwen's 2026-12-07 update retrained the head for
+  several steps; grafted onto the checkpoint (`tools/graft_mtp.py`), **MTP3** becomes worth it: code 107 → 126 tok/s
+  single-stream, prose and multi-stream within noise, chat single-stream −1 to −13%. `launch/serve.sh` keeps MTP2, the right default for the original head.
+- **The `local-inference-lab` repo now serves its QAD release** (revision `ec22828e`, 2026-12-07; MXFP8 `lm_head`).
+  It needs `QUANT_LM_HEAD=1` with this recipe's image. Against the earlier revision: −7% to +3% under load, −4% on
+  code and up to −15% on chat single-stream, and a clearly better score on our own conversations (mean token log-prob
+  +0.20 to +0.38). The earlier revision
+  `2dcbb0bf`, used for most measurements below, can no longer be downloaded.
 - **Optional INT8 Marlin (`LM_HEAD_INT8=1`, `DRAFT_LM_HEAD_INT8=1`, `MTP_INT8=1`):** quantizes the target `lm_head`,
   the sliced MTP draft head, and the entire bf16 MTP draft layer (7 dense linears + 256 MoE experts) at load time
   through Marlin W8A16. `DRAFT_LM_HEAD_INT8` and `MTP_INT8` are mathematically lossless (target weights untouched) and
@@ -164,6 +172,43 @@ The biggest win is under concurrency (`+18.7 tok/s` at 8 streams, max temp `63.0
 previously read dozens of unquantized bf16 MTP experts twice per step. Both `DRAFT_LM_HEAD_INT8` and `MTP_INT8` are
 opt-in (`0` by default).
 
+### Qwen's updated MTP head and the QAD release (2026-12-08)
+
+Every row but the last: MTP drafter with our **private** 48k draft vocabulary (French + code traffic, not shipped),
+`LM_HEAD_INT8=1 DRAFT_LM_HEAD_INT8=1 MTP_INT8=1`, 1M context, FP8 KV, GDN bf16, chunk 8192, 8 sequences. Last row: this
+recipe as shipped (`launch/serve.sh`, public 48k English+code list, 512k context, 16 sequences). GPU clock guard on all. `tests/general_bench.py`, greedy, single runs unless noted (run-to-run noise ~5%).
+Raw data: `results/gx10-mtp-graft-qad-2026-12-08.jsonl`.
+
+| checkpoint + MTP head | depth | 1 stream prose / chat / code | 4 / 8 / 16 streams | tokens per step |
+|---|---|---|---|---|
+| rev `2dcbb0bf`, original head | MTP2 | 83.8 / 78.3 / 106.8 | 182.5 / 232.5 / 388.8 | 2.17 |
+| rev `2dcbb0bf` + Qwen head 2026-12-07 | MTP2 | 92.2 / 90.0 / 106.6 | 181.0 / 243.0 / 398.9 | 2.24 |
+| rev `2dcbb0bf` + Qwen head 2026-12-07 (2 runs) | MTP3 | 83.4–92.6 / 78.0–88.9 / **126.3–127.0** | 185.3–188.2 / 236.0–239.3 / 385.4–398.4 | 2.55 |
+| QAD `ec22828e` + Qwen head 2026-12-07 | MTP3 | 88.6 / 75.2 / 121.2 | 172.4 / 246.1 / 379.4 | 2.54 |
+| same, full draft vocabulary, bf16 draft head | MTP3 | 72.3 / 81.5 / 106.4 | 167.5 / 228.2 / 352.5 | 2.64 |
+| same, reduced vocabulary with a bf16 draft head | MTP3 | 76.4 / 71.2 / 120.5 | 173.3 / 234.3 / — | 2.54 |
+| **QAD + Qwen head, `serve.sh`, public 48k list** | MTP3 | **91.4 / 94.2 / 116.6** | **180.9 / 258.7** / — | 2.56 |
+
+With the updated head, the second draft position is kept far more often when the first was: on rev `2dcbb0bf`, 49 →
+57% on prose and 66–67 → 86% on code. By position (`tests/accept_per_position.py`, QAD, MTP3, full draft vocabulary;
+share of all drafts, in brackets given the previous position was kept):
+
+| request | position 1 | position 2 | position 3 |
+|---|---|---|---|
+| prose, no reasoning | 71% | 43% (60%) | 25% (58%) |
+| chat, no reasoning | 67% | 38% (57%) | 21% (56%) |
+| code, no reasoning | 89% | 77% (86%) | 68% (88%) |
+
+GSM8K (`tests/gsm8k_accept.py`, 50 questions, greedy, no reasoning): rev `2dcbb0bf` + updated head, MTP3: 3.23–3.26
+tokens per step, 50/50; QAD, full draft vocabulary: 3.44, 50/50; QAD with the reduced vocabulary and INT8 draft head:
+3.24, 49/50; the recipe as shipped (public 48k list): 3.37, 50/50.
+
+On the QAD checkpoint our private (French-heavy) draft vocabulary costs acceptance on these English prompts, most on
+chat (position 1: 67 → 55%; the INT8 draft head is not the cause, a bf16 one gives 57%), but each draft step reads far less: +23% prose and +14% code single-stream, +3/+8/+8% at 4/8/16 streams,
+−8% on chat single-stream. Quality: on our own conversations (private data, teacher-forced), the QAD checkpoint's
+mean token log-prob is +0.20 to +0.38 above rev `2dcbb0bf` depending on length, with 72–84% top-1 agreement between
+the two. `LM_HEAD_INT8` is inert on it (its `lm_head` is already MXFP8).
+
 ### Long context, 16 streams and thermals
 
 `local-inference-lab` NVFP4, MTP2, public 32k draft vocabulary, INT8 `lm_head`, GDN bf16, chunk 8192. Every section
@@ -205,6 +250,14 @@ docker build -t qwen4-vllm:recipe -f docker/Dockerfile .
 # 2. weights (HF cache)
 hf download RadixArk/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2        # only for DRAFTER=dflash
+#    optional: QAD checkpoint + Qwen's updated MTP head (2026-12-07), for MTP=3
+L=ec22828e5c35e505b43c195133deb49a97e1c851   # local-inference-lab QAD release (MXFP8 lm_head)
+hf download local-inference-lab/Qwen4-35B-A3B-NVFP4 --revision $L
+Q=e45bb9529f2e6c3f4c2c91984926a3e1619f296d   # Qwen/Qwen4-35B-A3B revision with the updated MTP head
+hf download Qwen/Qwen4-35B-A3B --revision $Q model.safetensors.index.json
+hf download Qwen/Qwen4-35B-A3B --revision $Q $(python3 -c "import json,glob; wm=json.load(open(glob.glob('$HOME/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/$Q/model.safetensors.index.json')[0]))['weight_map']; print(*sorted({f for k,f in wm.items() if k.startswith('mtp.')}))")
+docker run --rm --entrypoint python3 -v ~/.cache/huggingface:/hf -v $PWD/tools:/tools qwen4-vllm:recipe /tools/graft_mtp.py \
+  /hf/hub/models--local-inference-lab--Qwen4-35B-A3B-NVFP4/snapshots/$L /hf/hub/models--Qwen--Qwen4-35B-A3B/snapshots/$Q /hf/local/qwen4-qad-mtp-graft
 
 # 3. reduced draft vocabulary: the public English+code list ships in vocab/ ...
 cp vocab/draft_vocab_en_code_32k.npy draft_vocab.npy
@@ -215,6 +268,7 @@ python3 tools/make_draft_vocab.py --size 32000 --out draft_vocab.npy my_logs.jso
 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh            # MTP2, recommended
 MODEL=local-inference-lab/Qwen4-35B-A3B-NVFP4 DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # ~7% faster
 MODEL=local-inference-lab/Qwen4-35B-A3B-NVFP4 DRAFT_VOCAB=$PWD/draft_vocab.npy LM_HEAD_INT8=1 DRAFT_LM_HEAD_INT8=1 MTP_INT8=1 launch/serve.sh  # fastest (opt-in INT8 Marlin)
+MODEL=/root/.cache/huggingface/local/qwen4-qad-mtp-graft QUANT_LM_HEAD=1 MTP=3 DRAFT_VOCAB=$PWD/draft_vocab.npy DRAFT_LM_HEAD_INT8=1 MTP_INT8=1 launch/serve.sh  # QAD + updated MTP head
 DRAFTER=dflash DRAFT_VOCAB=$PWD/draft_vocab.npy launch/serve.sh   # sequential use only
 
 # 5. memory watchdog (restarts the container before the box freezes)
@@ -228,8 +282,9 @@ All settings are environment variables documented at the top of `launch/serve.sh
 
 | Patch | Purpose |
 |---|---|
-| `frspec/patch_mtp_draft_vocab.py` | The MTP draft step scores only the ids in `DRAFT_VOCAB` (970 → 188 MiB read per drafted token with 48k ids, or → 94 MiB with `DRAFT_LM_HEAD_INT8=1` via Marlin W8A16). The target still verifies on the full vocabulary: outputs are identical. Idea from FR-Spec (frequency-ranked speculative sampling). |
-| `lmhead/patch_lm_head_int8.py` | INT8 weight-only target `lm_head` through Marlin, quantized after the weights load (`LM_HEAD_INT8=1`). |
+| `frspec/patch_mtp_draft_vocab.py` | The MTP draft step scores only the ids in `DRAFT_VOCAB` (970 → 188 MiB read per drafted token with 48k ids, or → 94 MiB with `DRAFT_LM_HEAD_INT8=1` via Marlin W8A16). The target still verifies on the full vocabulary: outputs are identical. Idea from FR-Spec (frequency-ranked speculative sampling). With an MXFP8 head (QAD release), only the kept rows are dequantized. |
+| `lmhead/patch_lm_head_int8.py` | INT8 weight-only target `lm_head` through Marlin, quantized after the weights load (`LM_HEAD_INT8=1`). Leaves a head the checkpoint already quantizes alone. |
+| `qad/patch_lm_head_quant_config.py` | Lets the target and MTP `lm_head` load the checkpoint's own quantization (`QUANT_LM_HEAD=1`, required by the QAD release's MXFP8 head). Fixed upstream by vLLM #70214 / #71999; skipped on images that have it. |
 | `mtp/patch_mtp_layer_int8.py` | INT8 weight-only MTP draft layer (7 dense linears + 256 MoE experts, 1,536 → 768 MiB) through Marlin W8A16 (`MTP_INT8=1`, lossless). |
 | `dflash/01_qwen4exp_allowlist_dflash.py` | Allows `dflash` for Qwen4Exp (upstream only allows MTP and n-gram). |
 | `dflash/02b_…` | Verification only: an older None-dereference is fixed upstream. |
