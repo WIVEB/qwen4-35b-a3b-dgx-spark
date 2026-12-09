@@ -23,7 +23,10 @@ Headline decode and prefill throughput on one GB10 (ASUS Ascent GX10, 512k max c
   vocabulary**. DFlash2 only pays off for strictly sequential use (plain chat, one-shot code generation).
 - **A reduced draft vocabulary is the biggest single lever for MTP**: with the public English+code list shipped in
   `vocab/` (32k ids): **+31–50% single-stream, +20–25% under load**, outputs unchanged. For other languages or your own
-  traffic, build one with `tools/make_draft_vocab.py`.
+  traffic, build one with `tools/make_draft_vocab.py`, **from what the model itself generates** (`--generated-only`:
+  reasoning and tool calls included, since they are most of the drafted tokens on an agentic workload). On our French
+  agentic traffic, rebuilding our list from 4 days of the model's own outputs took accepted tokens per step from 2.94
+  to 3.26 (+11%; real traffic, 270k decode steps over the day before vs 1.65M overnight after, same model and settings).
 - **Put the n-gram (Engram) table on disk**: the KV cache goes from ~1.8M to ~4.5M tokens, and it was also faster than keeping
   the table in memory at the same GPU clock (decode 80 vs 60 tok/s at 1k context, 82 vs 72 at 100k).
 - **Store the GDN state in bf16** (`--mamba-ssm-cache-dtype bfloat16`; the checkpoint asks float32): +5–8%, quality
@@ -175,7 +178,7 @@ opt-in (`0` by default).
 ### Qwen's updated MTP head and the QAD release (2026-12-08)
 
 Every row but the last: MTP drafter with our **private** 48k draft vocabulary (French + code traffic, not shipped),
-`LM_HEAD_INT8=1 DRAFT_LM_HEAD_INT8=1 MTP_INT8=1`, 1M context, FP8 KV, GDN bf16, chunk 8192, 8 sequences. Last row: this
+`LM_HEAD_INT8=1 DRAFT_LM_HEAD_INT8=1 MTP_INT8=1`, 1M context, FP8 KV, GDN bf16, chunk 8192, 16 sequences. Last row: this
 recipe as shipped (`launch/serve.sh`, public 48k English+code list, 512k context, 16 sequences). GPU clock guard on all. `tests/general_bench.py`, greedy, single runs unless noted (run-to-run noise ~5%).
 Raw data: `results/gx10-mtp-graft-qad-2026-12-08.jsonl`.
 
